@@ -1,4 +1,4 @@
-# IPP Everywhere driver for Haiku: project notes
+# IPP Everywhere driver for Haiku: Project Notes
 
 Status as of 2026-10-16 (discovery, capability polling, scale to fit,
 localization, IPP-USB, packaging, URF, shared HTTP layer included). Target printer: Epson EW-M630T series (EW-M630TW),

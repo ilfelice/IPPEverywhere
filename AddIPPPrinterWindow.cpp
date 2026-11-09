@@ -7,6 +7,8 @@
 #include "AddIPPPrinterWindow.h"
 
 #include <Button.h>
+#include <FindDirectory.h>
+#include <Path.h>
 #include <LayoutBuilder.h>
 #include <ListView.h>
 #include <MenuField.h>
@@ -18,6 +20,9 @@
 #include <StringView.h>
 #include <TextControl.h>
 #include <UTF8.h>
+
+#include <stdio.h>
+#include <time.h>
 
 #include "IPPClient.h"
 #include "IPPDiscovery.h"
@@ -163,6 +168,24 @@ AddIPPPrinterWindow::_StartSearch()
 }
 
 
+// Every search writes a diagnostic log, for detection reports from
+// printers we do not have: what was sent, what came back, why a printer
+// was or was not listed. Overwritten on each search; a few KB.
+static const char* kScanLogName = "ipp-everywhere-scan.log";
+
+
+static void
+LogLine(void* cookie, const char* line)
+{
+	FILE* file = (FILE*)cookie;
+	if (file != NULL) {
+		fputs(line, file);
+		fputc('\n', file);
+		fflush(file);
+	}
+}
+
+
 int32
 AddIPPPrinterWindow::_SearchThread(void* data)
 {
@@ -170,19 +193,45 @@ AddIPPPrinterWindow::_SearchThread(void* data)
 
 	BMessage results(kMsgResults);
 
+	FILE* log = NULL;
+	BPath logPath;
+	if (find_directory(B_USER_DIRECTORY, &logPath) == B_OK) {
+		logPath.Append(kScanLogName);
+		log = fopen(logPath.Path(), "w");
+	}
+	if (log != NULL) {
+		time_t now = time(NULL);
+		char stamp[64];
+		strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+		fprintf(log, "IPP Everywhere printer search, %s\n\n", stamp);
+	}
+
 	// USB first: plugged in printers with an IPP-USB interface
 	std::vector<IPPUSBPrinter> usbPrinters;
 	IPPUSB::Enumerate(usbPrinters);
+	if (log != NULL)
+		fprintf(log, "USB: %zu printer(s) with an IPP-USB interface\n",
+			usbPrinters.size());
 	for (size_t i = 0; i < usbPrinters.size(); i++) {
 		BString label = usbPrinters[i].Name();
 		label << " (USB)";
 		results.AddString("label", label);
 		results.AddString("url", usbPrinters[i].URL());
+		if (log != NULL)
+			fprintf(log, "  %s -> %s\n", label.String(),
+				usbPrinters[i].URL().String());
 	}
+	if (log != NULL)
+		fprintf(log, "\nNetwork:\n");
 
 	std::vector<DiscoveredPrinter> printers;
-	status_t status = IPPDiscovery::Browse(printers);
+	status_t status = IPPDiscovery::Browse(printers, 3000000, LogLine, log);
 	results.AddInt32("status", status);
+	if (log != NULL) {
+		fprintf(log, "\nResult: %zu network printer(s) listed, status %s\n",
+			printers.size(), status == B_OK ? "ok" : "error");
+		fclose(log);
+	}
 	for (size_t i = 0; i < printers.size(); i++) {
 		BString label = printers[i].name;
 		if (printers[i].model.Length() > 0 && printers[i].model != label)

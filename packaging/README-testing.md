@@ -75,6 +75,11 @@ with:
   network or USB.
 - What you printed from, and what you expected versus what came out (a
   photo of the page helps).
+- If the printer was not found by the search: the file
+  `/boot/home/ipp-everywhere-scan.log`. It is written every time the
+  "Add IPP printer" dialog searches and records what the search sent and
+  what the network answered. Make sure the printer is switched on, open
+  the dialog once, then attach the file.
 - The output of these two Terminal commands (replace "Epson" with the
   name you gave the printer):
 

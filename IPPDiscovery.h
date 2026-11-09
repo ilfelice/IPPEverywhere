@@ -28,13 +28,19 @@ struct DiscoveredPrinter {
 };
 
 
+// Optional diagnostic log: called with one line of text per event
+// (queries sent, packets received, records understood, final verdicts).
+typedef void (*IPPDiscoveryLog)(void* cookie, const char* line);
+
+
 class IPPDiscovery {
 public:
 	// Browses for about `timeout` microseconds and fills `printers`.
 	// Returns B_OK even if nothing was found; an error only if the
 	// sockets could not be set up.
 	static	status_t	Browse(std::vector<DiscoveredPrinter>& printers,
-							bigtime_t timeout = 3000000);
+							bigtime_t timeout = 3000000,
+							IPPDiscoveryLog log = NULL, void* cookie = NULL);
 };
 
 

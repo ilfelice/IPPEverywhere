@@ -8,6 +8,8 @@
 #include "IPPDiscovery.h"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -15,6 +17,8 @@
 #include <unistd.h>
 
 #include <ctype.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -188,11 +192,29 @@ BuildQuery(const std::vector<Question>& questions, bool unicastResponse)
 
 class Browser {
 public:
-	Browser()
+	Browser(IPPDiscoveryLog log, void* cookie)
 		:
 		fSocket(-1),
-		fUnicast(false)
+		fUnicast(false),
+		fLog(log),
+		fCookie(cookie),
+		fStart(system_time())
 	{
+	}
+
+	// printf-style line into the diagnostic log, with a timestamp
+	void Log(const char* format, ...)
+	{
+		if (fLog == NULL)
+			return;
+		char text[1024];
+		int n = snprintf(text, sizeof(text), "%6.3f  ",
+			(system_time() - fStart) / 1000000.0);
+		va_list args;
+		va_start(args, format);
+		vsnprintf(text + n, sizeof(text) - n, format, args);
+		va_end(args);
+		fLog(fCookie, text);
 	}
 
 	~Browser()
@@ -204,8 +226,10 @@ public:
 	status_t Open()
 	{
 		fSocket = socket(AF_INET, SOCK_DGRAM, 0);
-		if (fSocket < 0)
+		if (fSocket < 0) {
+			Log("socket() failed: %s", strerror(errno));
 			return B_ERROR;
+		}
 
 		int one = 1;
 		setsockopt(fSocket, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -222,22 +246,32 @@ public:
 			// Port taken (e.g. by mdnsd): use any port and ask the
 			// responders to answer us directly.
 			local.sin_port = 0;
-			if (bind(fSocket, (sockaddr*)&local, sizeof(local)) != 0)
+			if (bind(fSocket, (sockaddr*)&local, sizeof(local)) != 0) {
+				Log("bind() failed: %s", strerror(errno));
 				return B_ERROR;
+			}
 			fUnicast = true;
-		}
+			Log("port 5353 in use; using an ephemeral port, unicast replies "
+				"requested");
+		} else
+			Log("bound to port 5353");
 
 		ip_mreq mreq;
 		memset(&mreq, 0, sizeof(mreq));
 		mreq.imr_multiaddr.s_addr = inet_addr(kMulticastAddress);
 		mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-		setsockopt(fSocket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq,
-			sizeof(mreq));
+		if (setsockopt(fSocket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq,
+				sizeof(mreq)) != 0)
+			Log("joining %s failed: %s", kMulticastAddress, strerror(errno));
+		else
+			Log("joined multicast group %s", kMulticastAddress);
 
 		memset(&fGroup, 0, sizeof(fGroup));
 		fGroup.sin_family = AF_INET;
 		fGroup.sin_addr.s_addr = inet_addr(kMulticastAddress);
 		fGroup.sin_port = htons(kMDNSPort);
+
+		_FindBroadcastAddresses();
 		return B_OK;
 	}
 
@@ -245,9 +279,76 @@ public:
 	{
 		if (questions.empty())
 			return;
-		std::vector<uint8> query = BuildQuery(questions, fUnicast);
-		sendto(fSocket, &query[0], query.size(), 0, (sockaddr*)&fGroup,
-			sizeof(fGroup));
+		// Always ask for unicast replies (the "QU" bit): a responder that
+		// honours it answers straight to our address, which also works
+		// on adapters that never deliver multicast to us (seen on Haiku
+		// Wi-Fi). Responders may still reply multicast; both are read.
+		std::vector<uint8> query = BuildQuery(questions, true);
+		ssize_t sent = sendto(fSocket, &query[0], query.size(), 0,
+			(sockaddr*)&fGroup, sizeof(fGroup));
+		for (size_t i = 0; i < questions.size(); i++) {
+			Log("sent query %s%s%s type %u to %s (%zd bytes%s)",
+				questions[i].firstLabel.c_str(),
+				questions[i].firstLabel.empty() ? "" : ".",
+				questions[i].dotted.c_str(), questions[i].type,
+				kMulticastAddress, sent, sent < 0 ? strerror(errno) : "");
+		}
+		// The same query to each subnet's broadcast address, in case the
+		// multicast send is what fails on this adapter. Responders bound
+		// to 0.0.0.0:5353 receive broadcasts too.
+		for (size_t i = 0; i < fBroadcast.size(); i++) {
+			ssize_t n = sendto(fSocket, &query[0], query.size(), 0,
+				(sockaddr*)&fBroadcast[i], sizeof(fBroadcast[i]));
+			Log("sent the same query to broadcast %s (%zd bytes%s)",
+				inet_ntoa(fBroadcast[i].sin_addr), n,
+				n < 0 ? strerror(errno) : "");
+		}
+	}
+
+	// Collects the IPv4 broadcast address of every interface that has one.
+	void _FindBroadcastAddresses()
+	{
+		int one = 1;
+		setsockopt(fSocket, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+
+		struct ifaddrs* list = NULL;
+		if (getifaddrs(&list) != 0) {
+			Log("cannot list interfaces: %s", strerror(errno));
+			return;
+		}
+		for (struct ifaddrs* entry = list; entry != NULL;
+				entry = entry->ifa_next) {
+			if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_INET)
+				continue;
+			if ((entry->ifa_flags & IFF_UP) == 0
+				|| (entry->ifa_flags & IFF_LOOPBACK) != 0
+				|| (entry->ifa_flags & IFF_BROADCAST) == 0)
+				continue;
+			sockaddr_in target;
+			memset(&target, 0, sizeof(target));
+			if (entry->ifa_broadaddr != NULL
+				&& entry->ifa_broadaddr->sa_family == AF_INET) {
+				target = *(sockaddr_in*)entry->ifa_broadaddr;
+			} else if (entry->ifa_netmask != NULL
+				&& entry->ifa_netmask->sa_family == AF_INET) {
+				// no broadcast address reported: derive it from the mask
+				uint32 address
+					= ((sockaddr_in*)entry->ifa_addr)->sin_addr.s_addr;
+				uint32 mask
+					= ((sockaddr_in*)entry->ifa_netmask)->sin_addr.s_addr;
+				target.sin_addr.s_addr = address | ~mask;
+			} else
+				continue;
+			if (target.sin_addr.s_addr == 0
+				|| target.sin_addr.s_addr == htonl(INADDR_BROADCAST))
+				continue;
+			target.sin_family = AF_INET;
+			target.sin_port = htons(kMDNSPort);
+			fBroadcast.push_back(target);
+			Log("interface %s: broadcast %s", entry->ifa_name,
+				inet_ntoa(target.sin_addr));
+		}
+		freeifaddrs(list);
 	}
 
 	bool Receive(bigtime_t wait)
@@ -267,8 +368,10 @@ public:
 		memset(&from, 0, sizeof(from));
 		ssize_t n = recvfrom(fSocket, buffer, sizeof(buffer), 0,
 			(sockaddr*)&from, &fromLength);
-		if (n <= 12)
+		if (n <= 12) {
+			Log("received %zd bytes (too short, ignored)", n);
 			return true;
+		}
 		fSender.clear();
 		if (from.sin_family == AF_INET) {
 			char text[32];
@@ -277,6 +380,13 @@ public:
 				(a >> 16) & 0xff, (a >> 8) & 0xff, a & 0xff);
 			fSender = text;
 		}
+		uint16 flags = (buffer[2] << 8) | buffer[3];
+		Log("received %zd bytes from %s: %s, %u questions, %u answers, "
+			"%u authority, %u additional", n,
+			fSender.empty() ? "(non-IPv4 sender)" : fSender.c_str(),
+			(flags & 0x8000) ? "response" : "query",
+			(buffer[4] << 8) | buffer[5], (buffer[6] << 8) | buffer[7],
+			(buffer[8] << 8) | buffer[9], (buffer[10] << 8) | buffer[11]);
 		_Parse(buffer, n);
 		return true;
 	}
@@ -326,15 +436,24 @@ private:
 		std::string key = ToLower(name);
 		std::string serviceSuffix = std::string(".") + kService;
 
+		const char* typeName = type == kTypePTR ? "PTR" : type == kTypeSRV
+			? "SRV" : type == kTypeTXT ? "TXT" : type == kTypeA ? "A"
+			: type == 28 ? "AAAA" : type == 47 ? "NSEC" : "other";
+		Log("  record %s (%u) name \"%s\" %u bytes", typeName, type,
+			name.c_str(), rdLength);
+
 		switch (type) {
 			case kTypePTR:
 			{
-				if (key != kService)
+				if (key != kService) {
+					Log("    PTR for another service, ignored");
 					return;
+				}
 				std::string target;
 				size_t p = rdPos;
 				if (!ReadName(msg, length, p, target))
 					return;
+				Log("    PTR -> \"%s\"", target.c_str());
 				Instance& instance = fInstances[ToLower(target)];
 				if (instance.fullName.empty()) {
 					instance.fullName = target;
@@ -372,6 +491,8 @@ private:
 				if (ReadName(msg, length, p, target)) {
 					instance.host = target;
 					instance.haveSRV = true;
+					Log("    SRV -> host \"%s\" port %u", target.c_str(),
+						instance.port);
 				}
 				break;
 			}
@@ -379,8 +500,10 @@ private:
 			{
 				std::map<std::string, Instance>::iterator it
 					= fInstances.find(key);
-				if (it == fInstances.end())
+				if (it == fInstances.end()) {
+					Log("    TXT for an unknown instance, ignored");
 					return;
+				}
 				Instance& instance = it->second;
 				if (instance.sender.empty())
 					instance.sender = fSender;
@@ -398,6 +521,7 @@ private:
 					else
 						instance.txt[ToLower(entry.substr(0, eq))]
 							= entry.substr(eq + 1);
+					Log("    TXT %s", entry.c_str());
 				}
 				instance.haveTXT = true;
 				break;
@@ -410,6 +534,7 @@ private:
 				snprintf(text, sizeof(text), "%u.%u.%u.%u", msg[rdPos],
 					msg[rdPos + 1], msg[rdPos + 2], msg[rdPos + 3]);
 				fHosts[key] = text;
+				Log("    A -> %s", text);
 				break;
 			}
 			default:
@@ -420,7 +545,11 @@ private:
 	int								fSocket;
 	bool							fUnicast;
 	sockaddr_in						fGroup;
+	std::vector<sockaddr_in>		fBroadcast;
 	std::string						fSender;	// of the packet being parsed
+	IPPDiscoveryLog					fLog;
+	void*							fCookie;
+	bigtime_t						fStart;
 	std::map<std::string, Instance>	fInstances;
 	std::map<std::string, std::string> fHosts;
 };
@@ -430,14 +559,17 @@ private:
 
 status_t
 IPPDiscovery::Browse(std::vector<DiscoveredPrinter>& printers,
-	bigtime_t timeout)
+	bigtime_t timeout, IPPDiscoveryLog log, void* cookie)
 {
 	printers.clear();
 
-	Browser browser;
+	Browser browser(log, cookie);
+	browser.Log("mDNS browse for %s, %.1f s", kService, timeout / 1000000.0);
 	status_t status = browser.Open();
-	if (status != B_OK)
+	if (status != B_OK) {
+		browser.Log("socket setup failed, giving up");
 		return status;
+	}
 
 	std::vector<Question> initial;
 	Question ptr;
@@ -505,6 +637,7 @@ IPPDiscovery::Browse(std::vector<DiscoveredPrinter>& printers,
 
 	std::map<std::string, Instance>& instances = browser.Instances();
 	std::map<std::string, Instance>::iterator it;
+	browser.Log("search over: %zu instance(s) heard of", instances.size());
 	for (it = instances.begin(); it != instances.end(); it++) {
 		Instance& instance = it->second;
 		DiscoveredPrinter printer;
@@ -523,8 +656,17 @@ IPPDiscovery::Browse(std::vector<DiscoveredPrinter>& printers,
 			printer.model = instance.txt["ty"].c_str();
 		if (instance.txt.count("pdl"))
 			printer.formats = instance.txt["pdl"].c_str();
-		if (printer.IsComplete())
+		if (printer.IsComplete()) {
+			browser.Log("  \"%s\": listed as %s", printer.name.String(),
+				printer.URL().String());
 			printers.push_back(printer);
+		} else {
+			browser.Log("  \"%s\": DROPPED (name %s, port %u, path \"%s\", "
+				"address \"%s\", host \"%s\")", instance.fullName.c_str(),
+				printer.name.Length() > 0 ? "ok" : "missing", printer.port,
+				printer.path.String(), printer.address.String(),
+				printer.host.String());
+		}
 	}
 
 	return B_OK;
