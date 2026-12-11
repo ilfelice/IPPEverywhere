@@ -12,6 +12,7 @@
 #include <USBKit.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,6 +184,28 @@ ToLower(const std::string& s)
 }
 
 
+bool
+IPPUSB::ParseSize(const char* text, int base, size_t& size)
+{
+	while (*text == ' ' || *text == '\t')
+		text++;
+	// strtoul() would also accept a sign, and wrap a negative number
+	if (base == 16 ? !isxdigit((unsigned char)*text)
+			: !isdigit((unsigned char)*text))
+		return false;
+	char* end = NULL;
+	errno = 0;
+	unsigned long value = strtoul(text, &end, base);
+	if (errno != 0 || value > kMaxResponse)
+		return false;
+	// after the number: the end of the line, or a chunk extension
+	if (*end != '\0' && strchr(" \t\r\n;", *end) == NULL)
+		return false;
+	size = value;
+	return true;
+}
+
+
 size_t
 IPPUSB::CompleteMessageLength(const std::vector<uint8>& data)
 {
@@ -195,9 +218,13 @@ IPPUSB::CompleteMessageLength(const std::vector<uint8>& data)
 	size_t bodyStart = headerEnd + 4;
 	std::string header = ToLower(text.substr(0, headerEnd));
 
+	// A length the printer sends that makes no sense ends the message
+	// where it is: reading on cannot help, and ParseHTTP() rejects it.
 	size_t p = header.find("content-length:");
 	if (p != std::string::npos) {
-		size_t length = strtoul(header.c_str() + p + 15, NULL, 10);
+		size_t length;
+		if (!ParseSize(header.c_str() + p + 15, 10, length))
+			return data.size();
 		return data.size() >= bodyStart + length ? bodyStart + length : 0;
 	}
 
@@ -207,7 +234,9 @@ IPPUSB::CompleteMessageLength(const std::vector<uint8>& data)
 			size_t lineEnd = text.find("\r\n", pos);
 			if (lineEnd == std::string::npos)
 				return 0;
-			long size = strtol(text.c_str() + pos, NULL, 16);
+			size_t size;
+			if (!ParseSize(text.c_str() + pos, 16, size))
+				return data.size();
 			pos = lineEnd + 2;
 			if (size == 0) {
 				// optional trailers, then an empty line

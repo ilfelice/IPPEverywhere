@@ -47,6 +47,10 @@ public:
 	// Length of a complete HTTP message in `data`, 0 if more is needed
 	// (Content-Length and chunked transfer encoding are understood).
 	static	size_t		CompleteMessageLength(const std::vector<uint8>& data);
+	// Reads a Content-Length (base 10) or chunk size (base 16) the printer
+	// sent. False for anything that is not a plain number, or that is
+	// larger than any reply we accept.
+	static	bool		ParseSize(const char* text, int base, size_t& size);
 };
 
 

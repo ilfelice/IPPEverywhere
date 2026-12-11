@@ -353,8 +353,15 @@ ParseHTTP(const std::vector<uint8>& data, int& status,
 	if (space != std::string::npos)
 		status = atoi(header.c_str() + space + 1);
 
-	bool chunked = ToLower(header).find("transfer-encoding: chunked")
+	std::string lowerHeader = ToLower(header);
+	bool chunked = lowerHeader.find("transfer-encoding: chunked")
 		!= std::string::npos;
+
+	size_t length;
+	size_t p = lowerHeader.find("content-length:");
+	if (p != std::string::npos
+		&& !IPPUSB::ParseSize(lowerHeader.c_str() + p + 15, 10, length))
+		return false;
 
 	if (!chunked) {
 		body.assign(data.begin() + bodyStart, data.end());
@@ -366,11 +373,13 @@ ParseHTTP(const std::vector<uint8>& data, int& status,
 		size_t lineEnd = text.find("\r\n", pos);
 		if (lineEnd == std::string::npos)
 			break;
-		long size = strtol(text.c_str() + pos, NULL, 16);
+		size_t size;
+		if (!IPPUSB::ParseSize(text.c_str() + pos, 16, size))
+			return false;
 		pos = lineEnd + 2;
-		if (size <= 0)
+		if (size == 0)
 			break;
-		if (pos + size > data.size())
+		if (size > data.size() - pos)
 			size = data.size() - pos;
 		body.insert(body.end(), data.begin() + pos, data.begin() + pos + size);
 		pos += size + 2;
