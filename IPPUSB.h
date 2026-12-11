@@ -41,16 +41,20 @@ public:
 	// One HTTP request/response over IPP-USB. `request` is the complete
 	// HTTP request (headers and body); `response` receives the complete
 	// HTTP response. Returns B_OK, or an error with `error` filled in.
+	// `timeout` applies to each read; B_TIMED_OUT if the printer does not
+	// answer in time.
 	static	status_t	Exchange(const char* url,
 							const std::vector<uint8>& request,
-							std::vector<uint8>& response, BString& error);
+							std::vector<uint8>& response, BString& error,
+							bigtime_t timeout = 4000000);
 	// The same, but after `request` another `bodyLength` bytes are read
 	// from `body` and sent in pieces (a print job, too big to hold in
 	// memory).
 	static	status_t	Exchange(const char* url,
 							const std::vector<uint8>& request,
 							std::istream* body, size_t bodyLength,
-							std::vector<uint8>& response, BString& error);
+							std::vector<uint8>& response, BString& error,
+							bigtime_t timeout = 4000000);
 
 	// Length of a complete HTTP message in `data`, 0 if more is needed
 	// (Content-Length and chunked transfer encoding are understood).

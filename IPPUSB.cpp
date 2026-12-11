@@ -31,6 +31,8 @@ static const uint8 kIPPUSBProtocol = 4;
 
 static const size_t kTransferSize = 16384;
 static const size_t kMaxResponse = 16 * 1024 * 1024;
+// A printer that is busy printing may not take more data for a while.
+static const bigtime_t kWriteTimeout = 60000000;
 
 
 BString
@@ -262,7 +264,52 @@ IPPUSB::CompleteMessageLength(const std::vector<uint8>& data)
 // #pragma mark - exchange
 
 
-static bool
+struct TransferArgs {
+	const BUSBEndpoint*	endpoint;
+	void*				data;
+	size_t				length;
+	ssize_t				result;
+};
+
+
+static status_t
+TransferThread(void* cookie)
+{
+	TransferArgs* args = (TransferArgs*)cookie;
+	args->result = args->endpoint->BulkTransfer(args->data, args->length);
+	return B_OK;
+}
+
+
+// BulkTransfer() with a time limit. The USB Kit has none: the call waits in
+// the kernel until the printer answers. So the transfer runs in a thread of
+// its own, which is killed when the time is up. usb_raw's wait can be
+// interrupted by a kill; it then cancels the transfer itself. The thread is
+// waited for before returning, so `data` is not used after that.
+static ssize_t
+TimedBulkTransfer(const BUSBEndpoint* endpoint, void* data, size_t length,
+	bigtime_t timeout)
+{
+	TransferArgs args = { endpoint, data, length, B_ERROR };
+	thread_id thread = spawn_thread(TransferThread, "ipp-usb transfer",
+		B_NORMAL_PRIORITY, &args);
+	if (thread < 0)
+		return thread;
+	resume_thread(thread);
+
+	status_t exitValue;
+	status_t status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT, timeout,
+		&exitValue);
+	if (status != B_OK) {
+		kill_thread(thread);
+		wait_for_thread(thread, &exitValue);
+		return status == B_WOULD_BLOCK ? B_TIMED_OUT : status;
+	}
+	return args.result;
+}
+
+
+static ssize_t
 SendAll(const BUSBEndpoint* out, const uint8* data, size_t size)
 {
 	size_t sent = 0;
@@ -270,27 +317,28 @@ SendAll(const BUSBEndpoint* out, const uint8* data, size_t size)
 		size_t chunk = size - sent;
 		if (chunk > kTransferSize)
 			chunk = kTransferSize;
-		ssize_t n = out->BulkTransfer((void*)(data + sent), chunk);
+		ssize_t n = TimedBulkTransfer(out, (void*)(data + sent), chunk,
+			kWriteTimeout);
 		if (n < 0)
-			return false;
+			return n;
 		sent += n;
 	}
-	return true;
+	return sent;
 }
 
 
 status_t
 IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
-	std::vector<uint8>& response, BString& error)
+	std::vector<uint8>& response, BString& error, bigtime_t timeout)
 {
-	return Exchange(url, request, NULL, 0, response, error);
+	return Exchange(url, request, NULL, 0, response, error, timeout);
 }
 
 
 status_t
 IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 	std::istream* body, size_t bodyLength, std::vector<uint8>& response,
-	BString& error)
+	BString& error, bigtime_t timeout)
 {
 	response.clear();
 
@@ -366,9 +414,12 @@ IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 
 	// send: the request, then the body piece by piece
 	std::vector<uint8> buffer(kTransferSize);
-	if (!request.empty() && !SendAll(out, &request[0], request.size())) {
-		error = "USB write failed";
-		return B_ERROR;
+	ssize_t written = request.empty() ? 0
+		: SendAll(out, &request[0], request.size());
+	if (written < 0) {
+		error = written == B_TIMED_OUT
+			? "The USB printer does not take data" : "USB write failed";
+		return written == B_TIMED_OUT ? B_TIMED_OUT : B_ERROR;
 	}
 	size_t left = body != NULL ? bodyLength : 0;
 	while (left > 0) {
@@ -379,9 +430,11 @@ IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 			error = "Cannot read the print job";
 			return B_ERROR;
 		}
-		if (!SendAll(out, &buffer[0], got)) {
-			error = "USB write failed";
-			return B_ERROR;
+		written = SendAll(out, &buffer[0], got);
+		if (written < 0) {
+			error = written == B_TIMED_OUT
+				? "The USB printer does not take data" : "USB write failed";
+			return written == B_TIMED_OUT ? B_TIMED_OUT : B_ERROR;
 		}
 		left -= got;
 	}
@@ -389,7 +442,11 @@ IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 	// receive until the HTTP message is complete
 	int emptyReads = 0;
 	while (true) {
-		ssize_t n = in->BulkTransfer(&buffer[0], buffer.size());
+		ssize_t n = TimedBulkTransfer(in, &buffer[0], buffer.size(), timeout);
+		if (n == B_TIMED_OUT) {
+			error = "No response from the USB printer";
+			return B_TIMED_OUT;
+		}
 		if (n < 0) {
 			error = "USB read failed";
 			return B_ERROR;

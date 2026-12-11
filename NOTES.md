@@ -273,8 +273,11 @@ over which the very same HTTP/IPP exchange as on the network runs.
   branch on `IPPUSB::IsUSBURL()`; everything above the byte pipe is the
   same code. So "IPP (network or USB)" is the transport for USB as well.
 
-Caveat: the USB Kit's bulk transfers have no timeout, so a printer that
-never answers would block the job.
+The USB Kit's bulk transfers have no timeout of their own, so each
+transfer runs in a short-lived helper thread that is killed when the time
+is up (60 s per write, the caller's timeout per read); `usb_raw` cancels
+the transfer when its waiting thread is killed. A printer that stops
+answering now fails the job instead of blocking it.
 
 ### 4.7 Packaging
 

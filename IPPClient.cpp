@@ -588,7 +588,7 @@ IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
 {
 	if (IPPUSB::IsUSBURL(url)) {
 		return IPPUSB::Exchange(url, request, body, bodyLength, response,
-			errorText);
+			errorText, timeout);
 	}
 
 	std::string host;
