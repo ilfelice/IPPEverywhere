@@ -14,7 +14,7 @@ SRCS = \
 	../IPPClient.cpp \
 	../IPPUSB.cpp
 
-LIBS = be device network $(STDCPPLIBS)
+LIBS = be bnetapi device network $(STDCPPLIBS)
 
 LOCAL_INCLUDE_PATHS = . ..
 

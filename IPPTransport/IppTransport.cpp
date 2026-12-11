@@ -16,6 +16,7 @@ static const char *kJobAttributesAttribute = "ipp-everywhere:job-attributes";
 
 #include <pwd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ IppTransport::IppTransport(BMessage *msg)
 	__url[0]  = '\0';
 	__user[0] = '\0';
 	__file[0] = '\0';
+	__dir[0]  = '\0';
 	__jobid   = 0;
 	__error   = false;
 
@@ -79,11 +81,25 @@ IppTransport::IppTransport(BMessage *msg)
 
 		// Keep the temporary copy of the job out of the spool folder, the
 		// Printers preferences would otherwise list it as an unknown job.
+		// The temp folder is shared by everyone, so the file goes into a
+		// folder of its own with an unpredictable name (mkdtemp(), mode
+		// 0700): nobody else can put a symlink or a file there first and
+		// have the job overwrite something else.
 		BPath tempPath;
 		if (find_directory(B_SYSTEM_TEMP_DIRECTORY, &tempPath) != B_OK)
 			tempPath.SetTo(spool_path);
-		sprintf(__file, "%s/%s@ipp.%" B_PRId32, tempPath.Path(), __user,
-			__jobid);
+		snprintf(__dir, sizeof(__dir), "%s/ipp-job-XXXXXX", tempPath.Path());
+		if (mkdtemp(__dir) == NULL) {
+			__dir[0] = '\0';
+			__error = true;
+			return;
+		}
+		if (snprintf(__file, sizeof(__file), "%s/%s@ipp.%" B_PRId32, __dir,
+				__user, __jobid) >= (int)sizeof(__file)) {
+			__file[0] = '\0';
+			__error = true;
+			return;
+		}
 
 		__fs.open(__file, ios::in | ios::out | ios::binary | ios::trunc);
 		if (__fs.good()) {
@@ -149,27 +165,34 @@ IppTransport::~IppTransport()
 			}
 			request->setDelimiter(IPP_END_OF_ATTRIBUTES_TAG);
 
-			__fs.clear();
-			__fs.seekg(0, ios::beg);
-			request->setRawData(__fs, fssize);
-
 			// The HTTP exchange is the driver's (IPPClient), the same code
 			// for network and USB: HTTP/1.1 request, reply read until it
 			// is complete, chunked encoding decoded.
-			ostringstream bodyStream;
-			bodyStream << *request;
+			// Only the IPP header is built in memory; the job itself is
+			// sent straight from the spool file, a piece at a time.
+			ostringstream headStream;
+			headStream << *request;
 			delete request;
-			string bodyText = bodyStream.str();
-			std::vector<uint8> ippBody(bodyText.begin(), bodyText.end());
+			string ippHead = headStream.str();
 			std::vector<uint8> httpRequest;
 			std::vector<uint8> httpResponse;
 			BString exchangeError;
 
-			if (!IPPClient::BuildHTTPRequest(__url, ippBody, httpRequest)) {
+			__fs.clear();
+			__fs.seekg(0, ios::beg);
+
+			bool built = fssize >= 0 && IPPClient::BuildHTTPHeader(__url,
+				ippHead.size() + fssize, httpRequest);
+			if (built)
+				httpRequest.insert(httpRequest.end(), ippHead.begin(),
+					ippHead.end());
+
+			if (!built) {
 				__error = true;
-				error_msg = "invalid printer URL.";
-			} else if (IPPClient::Exchange(__url, httpRequest, httpResponse,
-					exchangeError) != B_OK) {
+				error_msg = fssize < 0 ? "cannot read the print job."
+					: "invalid printer URL.";
+			} else if (IPPClient::Exchange(__url, httpRequest, &__fs, fssize,
+					httpResponse, exchangeError) != B_OK) {
 				__error = true;
 				error_msg = exchangeError.String();
 			} else {
@@ -216,7 +239,10 @@ IppTransport::~IppTransport()
 		}
 	}
 
-	unlink(__file);
+	if (__file[0] != '\0')
+		unlink(__file);
+	if (__dir[0] != '\0')
+		rmdir(__dir);
 
 	if (__error) {
 		BAlert *alert = new BAlert("", error_msg.c_str(), "OK");

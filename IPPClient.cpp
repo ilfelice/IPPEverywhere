@@ -21,6 +21,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+
+#include <new>
+
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+#include <Certificate.h>
+#include <NetworkAddress.h>
+#include <SecureSocket.h>
+// SPDX-SnippetEnd
 
 
 // #pragma mark - IPPAttributes
@@ -165,9 +176,16 @@ IPPClient::ParseURL(const char* url, std::string& host, uint16& port,
 		return false;
 	std::string scheme = s.substr(0, p);
 	s = s.substr(p + 3);
-	port = scheme == "ipps" || scheme == "https" ? 443 : 631;
-	if (scheme == "http")
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+	// SPDX-License-Identifier: MIT
+	// ipps:// uses the same port as ipp:// (RFC 7472).
+	port = 631;
+	if (scheme == "https")
+		port = 443;
+	else if (scheme == "http")
 		port = 80;
+	// SPDX-SnippetEnd
 
 	size_t slash = s.find('/');
 	std::string hostPort = slash == std::string::npos ? s : s.substr(0, slash);
@@ -223,10 +241,61 @@ BuildRequest(const std::string& uri)
 }
 
 
+// SPDX-SnippetBegin
+// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+// SPDX-License-Identifier: MIT
+// A printer signs its own certificate, so every certificate is accepted
+// without a check. This keeps a passive listener from reading the job, but
+// not someone who can intercept the connection: that one can read or change
+// it. CUPS instead remembers a printer's certificate on first use and
+// refuses a changed one; this client does not do that yet.
+class PrinterSecureSocket : public BSecureSocket {
+public:
+	virtual bool CertificateVerificationFailed(BCertificate&, const char*)
+	{
+		return true;
+	}
+};
+// SPDX-SnippetEnd
+
+
 class Connection {
 public:
-	Connection() : fSocket(-1) {}
-	~Connection() { if (fSocket >= 0) close(fSocket); }
+	Connection() : fSocket(-1), fSecure(NULL) {}
+	~Connection()
+	{
+		if (fSocket >= 0)
+			close(fSocket);
+		delete fSecure;
+	}
+
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+	// SPDX-License-Identifier: MIT
+	// IPP over TLS, for ipps:// (and https://) printer URLs.
+	status_t ConnectSecure(const std::string& host, uint16 port,
+		bigtime_t timeout, BString& error)
+	{
+		BNetworkAddress address(host.c_str(), port);
+		if (address.InitCheck() != B_OK) {
+			error << "Cannot resolve " << host.c_str();
+			return B_ERROR;
+		}
+		fSecure = new(std::nothrow) PrinterSecureSocket;
+		if (fSecure == NULL) {
+			error = "Out of memory";
+			return B_NO_MEMORY;
+		}
+		status_t status = fSecure->Connect(address, timeout);
+		if (status == B_OK)
+			status = fSecure->SetTimeout(timeout);
+		if (status != B_OK) {
+			error << "Cannot make a TLS connection to " << host.c_str();
+			return status == B_TIMED_OUT ? B_TIMED_OUT : B_ERROR;
+		}
+		return B_OK;
+	}
+	// SPDX-SnippetEnd
 
 	status_t Connect(const std::string& host, uint16 port, bigtime_t timeout,
 		BString& error)
@@ -293,10 +362,32 @@ public:
 	{
 		size_t sent = 0;
 		while (sent < data.size()) {
-			ssize_t n = send(fSocket, &data[sent], data.size() - sent, 0);
+			ssize_t n = Write(&data[sent], data.size() - sent);
 			if (n <= 0)
 				return false;
 			sent += n;
+		}
+		return true;
+	}
+
+	// Sends `length` bytes read from `stream`, a piece at a time.
+	bool Send(std::istream& stream, size_t length)
+	{
+		char buffer[16384];
+		while (length > 0) {
+			size_t chunk = length < sizeof(buffer) ? length : sizeof(buffer);
+			stream.read(buffer, chunk);
+			size_t got = stream.gcount();
+			if (got == 0)
+				return false;
+			size_t sent = 0;
+			while (sent < got) {
+				ssize_t n = Write(buffer + sent, got - sent);
+				if (n <= 0)
+					return false;
+				sent += n;
+			}
+			length -= got;
 		}
 		return true;
 	}
@@ -308,7 +399,7 @@ public:
 		std::vector<uint8> data;
 		uint8 buffer[16384];
 		while (true) {
-			ssize_t n = recv(fSocket, buffer, sizeof(buffer), 0);
+			ssize_t n = Read(buffer, sizeof(buffer));
 			if (n <= 0)
 				break;
 			data.insert(data.end(), buffer, buffer + n);
@@ -321,7 +412,27 @@ public:
 	}
 
 private:
-	int fSocket;
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+	// SPDX-License-Identifier: MIT
+	// The same calls for a plain and a TLS connection.
+	ssize_t Write(const void* buffer, size_t size)
+	{
+		if (fSecure != NULL)
+			return fSecure->Write(buffer, size);
+		return send(fSocket, buffer, size, 0);
+	}
+
+	ssize_t Read(void* buffer, size_t size)
+	{
+		if (fSecure != NULL)
+			return fSecure->Read(buffer, size);
+		return recv(fSocket, buffer, size, 0);
+	}
+	// SPDX-SnippetEnd
+
+	int						fSocket;
+	PrinterSecureSocket*	fSecure;
 };
 
 
@@ -353,8 +464,15 @@ ParseHTTP(const std::vector<uint8>& data, int& status,
 	if (space != std::string::npos)
 		status = atoi(header.c_str() + space + 1);
 
-	bool chunked = ToLower(header).find("transfer-encoding: chunked")
+	std::string lowerHeader = ToLower(header);
+	bool chunked = lowerHeader.find("transfer-encoding: chunked")
 		!= std::string::npos;
+
+	size_t length;
+	size_t p = lowerHeader.find("content-length:");
+	if (p != std::string::npos
+		&& !IPPUSB::ParseSize(lowerHeader.c_str() + p + 15, 10, length))
+		return false;
 
 	if (!chunked) {
 		body.assign(data.begin() + bodyStart, data.end());
@@ -366,11 +484,13 @@ ParseHTTP(const std::vector<uint8>& data, int& status,
 		size_t lineEnd = text.find("\r\n", pos);
 		if (lineEnd == std::string::npos)
 			break;
-		long size = strtol(text.c_str() + pos, NULL, 16);
+		size_t size;
+		if (!IPPUSB::ParseSize(text.c_str() + pos, 16, size))
+			return false;
 		pos = lineEnd + 2;
-		if (size <= 0)
+		if (size == 0)
 			break;
-		if (pos + size > data.size())
+		if (size > data.size() - pos)
 			size = data.size() - pos;
 		body.insert(body.end(), data.begin() + pos, data.begin() + pos + size);
 		pos += size + 2;
@@ -505,6 +625,17 @@ bool
 IPPClient::BuildHTTPRequest(const char* url, const std::vector<uint8>& ippBody,
 	std::vector<uint8>& request)
 {
+	if (!BuildHTTPHeader(url, ippBody.size(), request))
+		return false;
+	request.insert(request.end(), ippBody.begin(), ippBody.end());
+	return true;
+}
+
+
+bool
+IPPClient::BuildHTTPHeader(const char* url, size_t bodyLength,
+	std::vector<uint8>& request)
+{
 	std::string path;
 	std::string hostHeader;
 	if (IPPUSB::IsUSBURL(url)) {
@@ -525,9 +656,8 @@ IPPClient::BuildHTTPRequest(const char* url, const std::vector<uint8>& ippBody,
 		"POST %s HTTP/1.1\r\nHost: %s\r\n"
 		"Content-Type: application/ipp\r\nContent-Length: %zu\r\n"
 		"Connection: close\r\n\r\n", path.c_str(), hostHeader.c_str(),
-		ippBody.size());
+		bodyLength);
 	request.assign(header, header + strlen(header));
-	request.insert(request.end(), ippBody.begin(), ippBody.end());
 	return true;
 }
 
@@ -536,8 +666,19 @@ status_t
 IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
 	std::vector<uint8>& response, BString& errorText, bigtime_t timeout)
 {
-	if (IPPUSB::IsUSBURL(url))
-		return IPPUSB::Exchange(url, request, response, errorText);
+	return Exchange(url, request, NULL, 0, response, errorText, timeout);
+}
+
+
+status_t
+IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
+	std::istream* body, size_t bodyLength, std::vector<uint8>& response,
+	BString& errorText, bigtime_t timeout)
+{
+	if (IPPUSB::IsUSBURL(url)) {
+		return IPPUSB::Exchange(url, request, body, bodyLength, response,
+			errorText, timeout);
+	}
 
 	std::string host;
 	std::string path;
@@ -548,10 +689,19 @@ IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
 	}
 
 	Connection connection;
-	status_t status = connection.Connect(host, port, timeout, errorText);
+	// SPDX-SnippetBegin
+	// SPDX-SnippetCopyrightText: 2026 R5 Operating System Contributors
+	// SPDX-License-Identifier: MIT
+	bool secure = strncasecmp(url, "ipps://", 7) == 0
+		|| strncasecmp(url, "https://", 8) == 0;
+	status_t status = secure
+		? connection.ConnectSecure(host, port, timeout, errorText)
+		: connection.Connect(host, port, timeout, errorText);
+	// SPDX-SnippetEnd
 	if (status != B_OK)
 		return status;
-	if (!connection.Send(request)) {
+	if (!connection.Send(request)
+		|| (body != NULL && !connection.Send(*body, bodyLength))) {
 		errorText = "Cannot send request";
 		return B_ERROR;
 	}

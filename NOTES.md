@@ -250,7 +250,7 @@ in the rdef).
 ### 4.6 IPP over USB
 
 The EW-M630T's classic USB printer interface (class 7/1/2, the one
-Haiku's usb_printer driver claims and the "USB Port" transport uses)
+Haiku's "USB Port" transport uses; Haiku has no kernel printer driver)
 only understands ESC/P: sending PWG raster there prints garbage. But the
 printer also implements IPP-USB (USB-IF, 2012): interfaces 1, 3, 4 and 5
 each have an alternate setting with class 7/1/4 and a bulk in/out pair,
@@ -263,7 +263,7 @@ over which the very same HTTP/IPP exchange as on the network runs.
   printers. Their URL is `ipp-usb://<vendor>:<product>/<serial>`.
 - `Exchange()` opens the device, picks an IPP-USB interface whose default
   alternate is not the classic printer interface (to stay clear of the
-  kernel driver), selects the alternate setting, writes the HTTP request
+  "USB Port" transport), selects the alternate setting, writes the HTTP request
   to the bulk out endpoint and reads the bulk in endpoint until the HTTP
   message is complete (Content-Length or chunked; there is no
   "connection close" on USB, so framing has to be exact). Requests are
@@ -273,8 +273,11 @@ over which the very same HTTP/IPP exchange as on the network runs.
   branch on `IPPUSB::IsUSBURL()`; everything above the byte pipe is the
   same code. So "IPP (network or USB)" is the transport for USB as well.
 
-Caveat: the USB Kit's bulk transfers have no timeout, so a printer that
-never answers would block the job.
+The USB Kit's bulk transfers have no timeout of their own, so each
+transfer runs in a short-lived helper thread that is killed when the time
+is up (60 s per write, the caller's timeout per read); `usb_raw` cancels
+the transfer when its waiting thread is killed. A printer that stops
+answering now fails the job instead of blocking it.
 
 ### 4.7 Packaging
 
@@ -326,6 +329,19 @@ the dialog queries it in a thread and enables the formats it offers. The
 choice is stored in the printer folder attribute `ipp-everywhere:format`
 and read by `PWGDriver::StartDocument()`; it only overrides the automatic
 choice when the printer really accepts the chosen format.
+
+### 4.9 IPP over TLS
+
+A printer URL that starts with `ipps://` (or `https://`) is reached over
+TLS, through Haiku's `BSecureSocket` (libbnetapi), for the capability query
+and for the job. The default port for `ipps://` is 631, as for `ipp://`
+(RFC 7472). A printer signs its own certificate, so `IPPClient` accepts
+every certificate without checking it. That protects a job against passive
+listening only: someone who can intercept the connection can still read or
+change it. CUPS is stricter: it stores a printer's certificate the first
+time (trust on first use) and refuses a changed one unless the user allows
+it. Doing the same here is a to-do (section 7). Discovery still only browses `_ipp._tcp` (see section 7). The TLS
+code comes from R5 Operating System's IPP transport (MIT).
 
 ## 5. Haiku bugs found on the way
 
@@ -435,6 +451,8 @@ Not working: Pe (fails silently; not investigated yet).
 ## 7. Ideas and to-do
 
 - Discovery: also browse `_ipps._tcp`; IPv6 (AAAA) once Haiku needs it.
+- `ipps://`: remember each printer's certificate on first use and refuse
+  a changed one, as CUPS does (4.9).
 - Custom paper sizes from the printer's `custom_min`/`custom_max` range.
 - Make transport failures mark the job as failed instead of leaving it
   in "Processing".
@@ -457,3 +475,10 @@ hey print_server quit
 Then Preferences > Printers > Add: driver "IPP Everywhere", transport
 "IPP (network or USB)". A dialog lists the IPP printers found on the network;
 pick one or type the URL.
+
+The IPP parser of the transport has a small test that needs no printer:
+
+```
+cd tests
+make test
+```
