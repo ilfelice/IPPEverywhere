@@ -16,6 +16,7 @@ static const char *kJobAttributesAttribute = "ipp-everywhere:job-attributes";
 
 #include <pwd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
@@ -43,6 +44,7 @@ IppTransport::IppTransport(BMessage *msg)
 	__url[0]  = '\0';
 	__user[0] = '\0';
 	__file[0] = '\0';
+	__dir[0]  = '\0';
 	__jobid   = 0;
 	__error   = false;
 
@@ -79,11 +81,25 @@ IppTransport::IppTransport(BMessage *msg)
 
 		// Keep the temporary copy of the job out of the spool folder, the
 		// Printers preferences would otherwise list it as an unknown job.
+		// The temp folder is shared by everyone, so the file goes into a
+		// folder of its own with an unpredictable name (mkdtemp(), mode
+		// 0700): nobody else can put a symlink or a file there first and
+		// have the job overwrite something else.
 		BPath tempPath;
 		if (find_directory(B_SYSTEM_TEMP_DIRECTORY, &tempPath) != B_OK)
 			tempPath.SetTo(spool_path);
-		sprintf(__file, "%s/%s@ipp.%" B_PRId32, tempPath.Path(), __user,
-			__jobid);
+		snprintf(__dir, sizeof(__dir), "%s/ipp-job-XXXXXX", tempPath.Path());
+		if (mkdtemp(__dir) == NULL) {
+			__dir[0] = '\0';
+			__error = true;
+			return;
+		}
+		if (snprintf(__file, sizeof(__file), "%s/%s@ipp.%" B_PRId32, __dir,
+				__user, __jobid) >= (int)sizeof(__file)) {
+			__file[0] = '\0';
+			__error = true;
+			return;
+		}
 
 		__fs.open(__file, ios::in | ios::out | ios::binary | ios::trunc);
 		if (__fs.good()) {
@@ -216,7 +232,10 @@ IppTransport::~IppTransport()
 		}
 	}
 
-	unlink(__file);
+	if (__file[0] != '\0')
+		unlink(__file);
+	if (__dir[0] != '\0')
+		rmdir(__dir);
 
 	if (__error) {
 		BAlert *alert = new BAlert("", error_msg.c_str(), "OK");
