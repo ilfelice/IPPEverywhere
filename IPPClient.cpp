@@ -301,6 +301,28 @@ public:
 		return true;
 	}
 
+	// Sends `length` bytes read from `stream`, a piece at a time.
+	bool Send(std::istream& stream, size_t length)
+	{
+		char buffer[16384];
+		while (length > 0) {
+			size_t chunk = length < sizeof(buffer) ? length : sizeof(buffer);
+			stream.read(buffer, chunk);
+			size_t got = stream.gcount();
+			if (got == 0)
+				return false;
+			size_t sent = 0;
+			while (sent < got) {
+				ssize_t n = send(fSocket, buffer + sent, got - sent, 0);
+				if (n <= 0)
+					return false;
+				sent += n;
+			}
+			length -= got;
+		}
+		return true;
+	}
+
 	// Reads until the HTTP message is complete (Content-Length reached,
 	// last chunk seen) or the peer closes the connection.
 	std::vector<uint8> ReceiveResponse()
@@ -514,6 +536,17 @@ bool
 IPPClient::BuildHTTPRequest(const char* url, const std::vector<uint8>& ippBody,
 	std::vector<uint8>& request)
 {
+	if (!BuildHTTPHeader(url, ippBody.size(), request))
+		return false;
+	request.insert(request.end(), ippBody.begin(), ippBody.end());
+	return true;
+}
+
+
+bool
+IPPClient::BuildHTTPHeader(const char* url, size_t bodyLength,
+	std::vector<uint8>& request)
+{
 	std::string path;
 	std::string hostHeader;
 	if (IPPUSB::IsUSBURL(url)) {
@@ -534,9 +567,8 @@ IPPClient::BuildHTTPRequest(const char* url, const std::vector<uint8>& ippBody,
 		"POST %s HTTP/1.1\r\nHost: %s\r\n"
 		"Content-Type: application/ipp\r\nContent-Length: %zu\r\n"
 		"Connection: close\r\n\r\n", path.c_str(), hostHeader.c_str(),
-		ippBody.size());
+		bodyLength);
 	request.assign(header, header + strlen(header));
-	request.insert(request.end(), ippBody.begin(), ippBody.end());
 	return true;
 }
 
@@ -545,8 +577,19 @@ status_t
 IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
 	std::vector<uint8>& response, BString& errorText, bigtime_t timeout)
 {
-	if (IPPUSB::IsUSBURL(url))
-		return IPPUSB::Exchange(url, request, response, errorText);
+	return Exchange(url, request, NULL, 0, response, errorText, timeout);
+}
+
+
+status_t
+IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
+	std::istream* body, size_t bodyLength, std::vector<uint8>& response,
+	BString& errorText, bigtime_t timeout)
+{
+	if (IPPUSB::IsUSBURL(url)) {
+		return IPPUSB::Exchange(url, request, body, bodyLength, response,
+			errorText);
+	}
 
 	std::string host;
 	std::string path;
@@ -560,7 +603,8 @@ IPPClient::Exchange(const char* url, const std::vector<uint8>& request,
 	status_t status = connection.Connect(host, port, timeout, errorText);
 	if (status != B_OK)
 		return status;
-	if (!connection.Send(request)) {
+	if (!connection.Send(request)
+		|| (body != NULL && !connection.Send(*body, bodyLength))) {
 		errorText = "Cannot send request";
 		return B_ERROR;
 	}

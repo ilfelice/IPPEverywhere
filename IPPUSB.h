@@ -13,6 +13,7 @@
 #include <OS.h>
 #include <String.h>
 
+#include <istream>
 #include <vector>
 
 
@@ -42,6 +43,13 @@ public:
 	// HTTP response. Returns B_OK, or an error with `error` filled in.
 	static	status_t	Exchange(const char* url,
 							const std::vector<uint8>& request,
+							std::vector<uint8>& response, BString& error);
+	// The same, but after `request` another `bodyLength` bytes are read
+	// from `body` and sent in pieces (a print job, too big to hold in
+	// memory).
+	static	status_t	Exchange(const char* url,
+							const std::vector<uint8>& request,
+							std::istream* body, size_t bodyLength,
 							std::vector<uint8>& response, BString& error);
 
 	// Length of a complete HTTP message in `data`, 0 if more is needed

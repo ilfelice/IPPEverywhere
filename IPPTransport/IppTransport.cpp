@@ -165,27 +165,34 @@ IppTransport::~IppTransport()
 			}
 			request->setDelimiter(IPP_END_OF_ATTRIBUTES_TAG);
 
-			__fs.clear();
-			__fs.seekg(0, ios::beg);
-			request->setRawData(__fs, fssize);
-
 			// The HTTP exchange is the driver's (IPPClient), the same code
 			// for network and USB: HTTP/1.1 request, reply read until it
 			// is complete, chunked encoding decoded.
-			ostringstream bodyStream;
-			bodyStream << *request;
+			// Only the IPP header is built in memory; the job itself is
+			// sent straight from the spool file, a piece at a time.
+			ostringstream headStream;
+			headStream << *request;
 			delete request;
-			string bodyText = bodyStream.str();
-			std::vector<uint8> ippBody(bodyText.begin(), bodyText.end());
+			string ippHead = headStream.str();
 			std::vector<uint8> httpRequest;
 			std::vector<uint8> httpResponse;
 			BString exchangeError;
 
-			if (!IPPClient::BuildHTTPRequest(__url, ippBody, httpRequest)) {
+			__fs.clear();
+			__fs.seekg(0, ios::beg);
+
+			bool built = fssize >= 0 && IPPClient::BuildHTTPHeader(__url,
+				ippHead.size() + fssize, httpRequest);
+			if (built)
+				httpRequest.insert(httpRequest.end(), ippHead.begin(),
+					ippHead.end());
+
+			if (!built) {
 				__error = true;
-				error_msg = "invalid printer URL.";
-			} else if (IPPClient::Exchange(__url, httpRequest, httpResponse,
-					exchangeError) != B_OK) {
+				error_msg = fssize < 0 ? "cannot read the print job."
+					: "invalid printer URL.";
+			} else if (IPPClient::Exchange(__url, httpRequest, &__fs, fssize,
+					httpResponse, exchangeError) != B_OK) {
 				__error = true;
 				error_msg = exchangeError.String();
 			} else {

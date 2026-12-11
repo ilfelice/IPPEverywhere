@@ -262,9 +262,35 @@ IPPUSB::CompleteMessageLength(const std::vector<uint8>& data)
 // #pragma mark - exchange
 
 
+static bool
+SendAll(const BUSBEndpoint* out, const uint8* data, size_t size)
+{
+	size_t sent = 0;
+	while (sent < size) {
+		size_t chunk = size - sent;
+		if (chunk > kTransferSize)
+			chunk = kTransferSize;
+		ssize_t n = out->BulkTransfer((void*)(data + sent), chunk);
+		if (n < 0)
+			return false;
+		sent += n;
+	}
+	return true;
+}
+
+
 status_t
 IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 	std::vector<uint8>& response, BString& error)
+{
+	return Exchange(url, request, NULL, 0, response, error);
+}
+
+
+status_t
+IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
+	std::istream* body, size_t bodyLength, std::vector<uint8>& response,
+	BString& error)
 {
 	response.clear();
 
@@ -338,22 +364,29 @@ IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 		return B_ERROR;
 	}
 
-	// send
-	size_t sent = 0;
-	while (sent < request.size()) {
-		size_t chunk = request.size() - sent;
-		if (chunk > kTransferSize)
-			chunk = kTransferSize;
-		ssize_t n = out->BulkTransfer((void*)&request[sent], chunk);
-		if (n < 0) {
+	// send: the request, then the body piece by piece
+	std::vector<uint8> buffer(kTransferSize);
+	if (!request.empty() && !SendAll(out, &request[0], request.size())) {
+		error = "USB write failed";
+		return B_ERROR;
+	}
+	size_t left = body != NULL ? bodyLength : 0;
+	while (left > 0) {
+		size_t chunk = left < buffer.size() ? left : buffer.size();
+		body->read((char*)&buffer[0], chunk);
+		size_t got = body->gcount();
+		if (got == 0) {
+			error = "Cannot read the print job";
+			return B_ERROR;
+		}
+		if (!SendAll(out, &buffer[0], got)) {
 			error = "USB write failed";
 			return B_ERROR;
 		}
-		sent += n;
+		left -= got;
 	}
 
 	// receive until the HTTP message is complete
-	std::vector<uint8> buffer(kTransferSize);
 	int emptyReads = 0;
 	while (true) {
 		ssize_t n = in->BulkTransfer(&buffer[0], buffer.size());

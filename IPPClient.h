@@ -11,6 +11,7 @@
 #include <OS.h>
 #include <String.h>
 
+#include <istream>
 #include <map>
 #include <string>
 #include <vector>
@@ -69,11 +70,25 @@ public:
 	static	bool				BuildHTTPRequest(const char* url,
 									const std::vector<uint8>& ippBody,
 									std::vector<uint8>& request);
+	// Only the HTTP header of such a request, for a body of `bodyLength`
+	// bytes sent separately (see the Exchange() with a body below).
+	static	bool				BuildHTTPHeader(const char* url,
+									size_t bodyLength,
+									std::vector<uint8>& header);
 	// Sends an HTTP request to the printer and receives the whole reply:
 	// over TCP for ipp://, over USB for ipp-usb://. The reply is complete
 	// when its Content-Length or chunked body is in, or the peer closes.
 	static	status_t			Exchange(const char* url,
 									const std::vector<uint8>& request,
+									std::vector<uint8>& response,
+									BString& errorText,
+									bigtime_t timeout = 4000000);
+	// The same, but after `request` another `bodyLength` bytes are read
+	// from `body` and sent in pieces, so a large print job is never held
+	// in memory.
+	static	status_t			Exchange(const char* url,
+									const std::vector<uint8>& request,
+									std::istream* body, size_t bodyLength,
 									std::vector<uint8>& response,
 									BString& errorText,
 									bigtime_t timeout = 4000000);
