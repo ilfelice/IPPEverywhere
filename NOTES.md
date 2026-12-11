@@ -250,7 +250,7 @@ in the rdef).
 ### 4.6 IPP over USB
 
 The EW-M630T's classic USB printer interface (class 7/1/2, the one
-Haiku's usb_printer driver claims and the "USB Port" transport uses)
+Haiku's "USB Port" transport uses; Haiku has no kernel printer driver)
 only understands ESC/P: sending PWG raster there prints garbage. But the
 printer also implements IPP-USB (USB-IF, 2012): interfaces 1, 3, 4 and 5
 each have an alternate setting with class 7/1/4 and a bulk in/out pair,
@@ -263,7 +263,7 @@ over which the very same HTTP/IPP exchange as on the network runs.
   printers. Their URL is `ipp-usb://<vendor>:<product>/<serial>`.
 - `Exchange()` opens the device, picks an IPP-USB interface whose default
   alternate is not the classic printer interface (to stay clear of the
-  kernel driver), selects the alternate setting, writes the HTTP request
+  "USB Port" transport), selects the alternate setting, writes the HTTP request
   to the bulk out endpoint and reads the bulk in endpoint until the HTTP
   message is complete (Content-Length or chunked; there is no
   "connection close" on USB, so framing has to be exact). Requests are
@@ -273,8 +273,11 @@ over which the very same HTTP/IPP exchange as on the network runs.
   branch on `IPPUSB::IsUSBURL()`; everything above the byte pipe is the
   same code. So "IPP (network or USB)" is the transport for USB as well.
 
-Caveat: the USB Kit's bulk transfers have no timeout, so a printer that
-never answers would block the job.
+The USB Kit's bulk transfers have no timeout of their own, so each
+transfer runs in a short-lived helper thread that is killed when the time
+is up (60 s per write, the caller's timeout per read); `usb_raw` cancels
+the transfer when its waiting thread is killed. A printer that stops
+answering now fails the job instead of blocking it.
 
 ### 4.7 Packaging
 

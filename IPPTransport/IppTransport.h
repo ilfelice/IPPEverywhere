@@ -29,6 +29,7 @@ private:
 	char    __url[256];
 	char    __user[256];
 	char    __file[256];
+	char    __dir[256];
 	int32   __jobid;
 	string  __spool_path;
 	bool    __error;
