@@ -6,8 +6,10 @@
 
 #include "IPPUSB.h"
 
+#include <Autolock.h>
 #include <Directory.h>
 #include <Entry.h>
+#include <Locker.h>
 #include <Path.h>
 #include <USBKit.h>
 
@@ -18,6 +20,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include <map>
 #include <string>
 
 
@@ -33,6 +36,11 @@ static const size_t kTransferSize = 16384;
 static const size_t kMaxResponse = 16 * 1024 * 1024;
 // A printer that is busy printing may not take more data for a while.
 static const bigtime_t kWriteTimeout = 60000000;
+
+// Where Find() last found a printer, by URL, so that not every request has
+// to walk the whole USB tree.
+static BLocker sDevicePathLock("ipp-usb device paths");
+static std::map<BString, BString> sDevicePaths;
 
 
 BString
@@ -105,6 +113,22 @@ HasIPPUSB(BUSBDevice& device)
 }
 
 
+// Fills `printer` from an opened device; false if it has no IPP-USB.
+static bool
+ReadPrinter(BUSBDevice& device, const char* path, IPPUSBPrinter& printer)
+{
+	if (device.IsHub() || !HasIPPUSB(device))
+		return false;
+	printer.devicePath = path;
+	printer.manufacturer = device.ManufacturerString();
+	printer.product = device.ProductString();
+	printer.serial = device.SerialNumberString();
+	printer.vendorID = device.VendorID();
+	printer.productID = device.ProductID();
+	return true;
+}
+
+
 static void
 ScanDirectory(const char* path, std::vector<IPPUSBPrinter>& printers)
 {
@@ -121,19 +145,12 @@ ScanDirectory(const char* path, std::vector<IPPUSBPrinter>& printers)
 			continue;
 		}
 		BUSBDevice device(entryPath.Path());
-		if (device.InitCheck() != B_OK || device.IsHub())
-			continue;
-		if (!HasIPPUSB(device))
+		if (device.InitCheck() != B_OK)
 			continue;
 
 		IPPUSBPrinter printer;
-		printer.devicePath = entryPath.Path();
-		printer.manufacturer = device.ManufacturerString();
-		printer.product = device.ProductString();
-		printer.serial = device.SerialNumberString();
-		printer.vendorID = device.VendorID();
-		printer.productID = device.ProductID();
-		printers.push_back(printer);
+		if (ReadPrinter(device, entryPath.Path(), printer))
+			printers.push_back(printer);
 	}
 }
 
@@ -159,6 +176,27 @@ IPPUSB::Find(const char* url, IPPUSBPrinter& printer)
 	const char* slash = strchr(rest, '/');
 	BString serial(slash != NULL ? slash + 1 : "");
 
+	// First try where the printer was last time; walk the whole tree only
+	// when it is not there (unplugged, or plugged into another port).
+	BString cachedPath;
+	{
+		BAutolock locker(sDevicePathLock);
+		std::map<BString, BString>::const_iterator it = sDevicePaths.find(url);
+		if (it != sDevicePaths.end())
+			cachedPath = it->second;
+	}
+	if (cachedPath.Length() > 0) {
+		BUSBDevice device(cachedPath.String());
+		IPPUSBPrinter candidate;
+		if (device.InitCheck() == B_OK
+			&& ReadPrinter(device, cachedPath.String(), candidate)
+			&& candidate.vendorID == vendor && candidate.productID == product
+			&& (serial.Length() == 0 || candidate.serial == serial)) {
+			printer = candidate;
+			return true;
+		}
+	}
+
 	std::vector<IPPUSBPrinter> printers;
 	Enumerate(printers);
 	for (size_t i = 0; i < printers.size(); i++) {
@@ -167,8 +205,13 @@ IPPUSB::Find(const char* url, IPPUSBPrinter& printer)
 		if (serial.Length() > 0 && printers[i].serial != serial)
 			continue;
 		printer = printers[i];
+		BAutolock locker(sDevicePathLock);
+		sDevicePaths[url] = printer.devicePath;
 		return true;
 	}
+
+	BAutolock locker(sDevicePathLock);
+	sDevicePaths.erase(url);
 	return false;
 }
 
