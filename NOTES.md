@@ -475,3 +475,10 @@ hey print_server quit
 Then Preferences > Printers > Add: driver "IPP Everywhere", transport
 "IPP (network or USB)". A dialog lists the IPP printers found on the network;
 pick one or type the URL.
+
+The IPP parser of the transport has a small test that needs no printer:
+
+```
+cd tests
+make test
+```

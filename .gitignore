@@ -3,3 +3,4 @@ IPPTransport/objects.*/
 package/
 *.hpkg
 .screenshots/
+tests/IppContentTest
