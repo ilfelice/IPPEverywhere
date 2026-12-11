@@ -330,6 +330,19 @@ choice is stored in the printer folder attribute `ipp-everywhere:format`
 and read by `PWGDriver::StartDocument()`; it only overrides the automatic
 choice when the printer really accepts the chosen format.
 
+### 4.9 IPP over TLS
+
+A printer URL that starts with `ipps://` (or `https://`) is reached over
+TLS, through Haiku's `BSecureSocket` (libbnetapi), for the capability query
+and for the job. The default port for `ipps://` is 631, as for `ipp://`
+(RFC 7472). A printer signs its own certificate, so `IPPClient` accepts
+every certificate without checking it. That protects a job against passive
+listening only: someone who can intercept the connection can still read or
+change it. CUPS is stricter: it stores a printer's certificate the first
+time (trust on first use) and refuses a changed one unless the user allows
+it. Doing the same here is a to-do (section 7). Discovery still only browses `_ipp._tcp` (see section 7). The TLS
+code comes from R5 Operating System's IPP transport (MIT).
+
 ## 5. Haiku bugs found on the way
 
 ### 5.1 IPP transport is broken on x86_64
@@ -438,6 +451,8 @@ Not working: Pe (fails silently; not investigated yet).
 ## 7. Ideas and to-do
 
 - Discovery: also browse `_ipps._tcp`; IPv6 (AAAA) once Haiku needs it.
+- `ipps://`: remember each printer's certificate on first use and refuse
+  a changed one, as CUPS does (4.9).
 - Custom paper sizes from the printer's `custom_min`/`custom_max` range.
 - Make transport failures mark the job as failed instead of leaving it
   in "Processing".

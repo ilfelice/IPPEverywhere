@@ -51,7 +51,7 @@ RDEFS = IPPEverywhere.rdef
 ## into the add-on when they exist.
 LOCALES = en
 
-LIBS = be device localestub network $(STDCPPLIBS)
+LIBS = be bnetapi device localestub network $(STDCPPLIBS)
 
 LOCAL_INCLUDE_PATHS = libprint
 SYSTEM_INCLUDE_PATHS = /boot/system/develop/headers/private/shared
