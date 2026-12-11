@@ -403,8 +403,9 @@ IPPUSB::Exchange(const char* url, const std::vector<uint8>& request,
 	}
 
 	// Pick an IPP-USB interface. Prefer one whose default alternate is not
-	// a printer class interface: that one is claimed by the kernel's
-	// usb_printer driver for the classic print channel.
+	// a printer class interface: that one is the classic print channel,
+	// which Haiku's "USB Port" transport (user space, through the USB Kit
+	// like this code) may be using. Haiku has no kernel printer driver.
 	const BUSBInterface* chosen = NULL;
 	int32 chosenAlternate = -1;
 	uint32 count = config->CountInterfaces();
